@@ -382,6 +382,7 @@ async function pull(){
   syncing=true; syncErr=''; renderStatus();
   try{
     const lists = await getAll('users/@me/lists', 'items');
+    try{ const dl = await api('GET','users/@me/lists/@default'); if(dl?.id){ CFG.defaultList=dl.id; saveCfg(); } }catch(e){ if(e.status===401) throw e; }
     const since = new Date(Date.now()-14*DAY).toISOString();
     // Two requests per list: Google's completedMin filter drops every open task, so open and recently-done are fetched separately.
     const per = await Promise.all(lists.map(async l => {
@@ -429,6 +430,14 @@ function setLists(raw){
 let queue = store.get('queue', []);
 const saveQueue = () => store.set('queue', queue);
 function enqueue(op){ queue.push(op); saveQueue(); renderStatus(); flush(); }
+function remapListId(from, to){
+  for(const l of LISTS) if(l.id===from) l.id=to;
+  for(const c of clusters) if(c.id===from) c.id=to;
+  for(const t of tasks) if(t.list===from) t.list=to;
+  for(const op of queue){ for(const k of ['list','from','to','id']) if(op[k]===from) op[k]=to; }
+  if(CFG.hub===from){ CFG.hub=to; saveCfg(); }
+  if(addDraft && addDraft.list===from) addDraft.list=to;
+}
 function remapId(from, to){
   for(const t of tasks){ if(t.id===from) t.id=to; if(t.parent===from) t.parent=to; }
   for(const op of queue){ if(op.id===from) op.id=to; if(op.parent===from) op.parent=to; }
@@ -449,7 +458,7 @@ async function flush(){
       catch(e){
         if(e.status===401){ needAuth(); return; }
         if(e.network || e.status>=500 || e.status===429){ setTimeout(flush, 15000); return; }
-        if(e.status===404 && (op.type==='delete' || op.type==='patch')){ queue.shift(); saveQueue(); needPull=true; continue; }
+        if(e.status===404 && ['delete','patch','listPatch','listDelete'].includes(op.type)){ queue.shift(); saveQueue(); needPull=true; continue; }
         queue.shift(); saveQueue(); needPull=true;
         showToast(`Couldn’t save to Google Tasks: ${e.detail||e.message}`);
       }
@@ -477,6 +486,13 @@ async function runOp(op){
     }
   } else if(op.type==='delete'){
     try{ await api('DELETE', `lists/${L(op.list)}/tasks/${L(op.id)}`); }catch(e){ if(e.status!==404) throw e; }
+  } else if(op.type==='listInsert'){
+    const res = await api('POST', 'users/@me/lists', {title:op.title});
+    remapListId(op.id, res.id); saveCache();
+  } else if(op.type==='listPatch'){
+    await api('PATCH', `users/@me/lists/${L(op.id)}`, {title:op.title});
+  } else if(op.type==='listDelete'){
+    await api('DELETE', `users/@me/lists/${L(op.id)}`);
   }
 }
 // Text edits are batched so typing doesn't send a request per keystroke.
@@ -1102,23 +1118,100 @@ function renderTaskSheet(){
   };
 }
 
+/* ---------- Lists: create / rename / delete ---------- */
+const isTmp = id => String(id).startsWith('tmp-');
+function createList(name){
+  name = name.trim(); if(!name) return null;
+  const l = {id:tmpId(), name, hue: HUES[LISTS.length % HUES.length]};
+  LISTS.push(l); syncClusters(); enqueue({type:'listInsert', id:l.id, title:name});
+  changed(); fitAll(true); return l;
+}
+function renameList(id, name){
+  const l = LISTS.find(x=>x.id===id); name=name.trim();
+  if(!l || !name || name===l.name) return;
+  l.name = name; enqueue({type:'listPatch', id, title:name}); changed(false);
+}
+function listOpenCount(id){ return tasks.filter(t=>t.list===id && t.status!=='completed').length; }
+function deleteList(id){
+  const l = LISTS.find(x=>x.id===id); if(!l) return;
+  tasks = tasks.filter(t=>t.list!==id);
+  LISTS = LISTS.filter(x=>x.id!==id);
+  queue = queue.filter(op=>op.list!==id || op.type==='listInsert');
+  saveQueue();
+  if(CFG.hub===id){ CFG.hub=''; saveCfg(); setLists(LISTS); }
+  enqueue({type:'listDelete', id});
+  syncClusters(); changed(); fitAll(true);
+}
+function openLists(){
+  state.mode='lists'; state.sel=null;
+  sheet.innerHTML = `
+    <div class="grab"></div>
+    <div class="sh-head"><button class="mini" id="m-back">‹ Settings</button><div class="sh-title" style="margin-left:6px">Lists</div><button class="x" id="m-close" aria-label="Close">×</button></div>
+    <div class="subs" style="margin-bottom:12px">${LISTS.map(l=>{
+      const n=listOpenCount(l.id), locked = l.id===CFG.defaultList;
+      return `<div class="sub" style="gap:8px"><span class="ldot" style="background:hsl(${l.hue},55%,65%);flex:none"></span>
+        <input class="txt" data-ren="${l.id}" value="${esc(l.name)}" aria-label="List name" style="padding:6px 8px;font-size:16px">
+        <span class="sub-d" style="white-space:nowrap">${n} open</span>
+        ${locked ? '<span class="sub-d" title="Google Tasks keeps its default list">Default</span>' : `<button type="button" class="mini" data-del="${l.id}" data-n="${n}">Delete</button>`}</div>`; }).join('')}</div>
+    <div class="flabel">New list</div>
+    <div class="addsub"><input class="txt" id="m-new" placeholder="List name" style="font-size:16px"><button type="button" class="mini" id="m-add">Create</button></div>
+    <p class="muted" style="font-size:12px;margin:10px 0 0">Changes save to Google Tasks. Deleting a list also deletes its tasks in Google Tasks.</p>`;
+  showSheet();
+  const $=q=>sheet.querySelector(q);
+  $('#m-close').onclick=closeSheet;
+  $('#m-back').onclick=openSettings;
+  const add=()=>{ const v=$('#m-new').value; if(!v.trim()){ $('#m-new').focus(); return; } const l=createList(v); openLists(); showToast(`Created “${l.name}”`); };
+  $('#m-add').onclick=add;
+  $('#m-new').onkeydown=e=>{ if(e.key==='Enter'){ e.preventDefault(); add(); } };
+  sheet.querySelectorAll('[data-ren]').forEach(inp=>{
+    const commit=()=>{ if(!inp.value.trim()){ inp.value=listOf(inp.dataset.ren).name; return; } renameList(inp.dataset.ren, inp.value); };
+    inp.onchange=commit; inp.onkeydown=e=>{ if(e.key==='Enter'){ e.preventDefault(); inp.blur(); } };
+  });
+  sheet.querySelectorAll('[data-del]').forEach(b=>b.onclick=()=>{
+    if(LISTS.length<=1){ showToast('Google Tasks needs at least one list'); return; }
+    const n=+b.dataset.n;
+    if(!b.classList.contains('danger')){ b.classList.add('danger','confirm'); b.style.padding='7px 10px'; b.textContent = n ? `Delete + ${n} task${n===1?'':'s'}?` : 'Confirm';
+      setTimeout(()=>{ if(b.isConnected){ b.classList.remove('danger','confirm'); b.style.padding=''; b.textContent='Delete'; } },3500); return; }
+    const name=listOf(b.dataset.del).name; deleteList(b.dataset.del); openLists(); showToast(`Deleted list “${name}”`);
+  });
+}
+
 /* Quick add */
 let addDraft = null;
 function openAdd(){
   if(!LISTS.length){ showToast('Sign in to add tasks'); return; }
   state.mode='add'; state.sel=null;
-  addDraft = {list:hubId(), p:0, due:offDate(0)};
+  addDraft = {list:hubId(), p:0, due:offDate(0), kind:'task'};
   renderAddSheet(); showSheet();
   setTimeout(()=>sheet.querySelector('#a-title')?.focus(), 250);
 }
 function renderAddSheet(){
-  const d = addDraft; const L=listOf(d.list);
+  const d = addDraft;
+  const kindSeg = `<div class="seg" id="a-kind" style="grid-template-columns:1fr 1fr;margin-bottom:12px"><button type="button" data-k="task" class="${d.kind==='task'?'on':''}">Task</button><button type="button" data-k="list" class="${d.kind==='list'?'on':''}">List</button></div>`;
+  const bindKind = () => { sheet.querySelector('#a-kind').onclick = e=>{ const b=e.target.closest('[data-k]'); if(b && b.dataset.k!==d.kind){ d.kind=b.dataset.k; renderAddSheet(); setTimeout(()=>sheet.querySelector(d.kind==='list'?'#a-lname':'#a-title')?.focus(),50); } }; };
+  if(d.kind==='list'){
+    sheet.innerHTML = `
+      <div class="grab"></div>
+      <div class="sh-head"><div class="sh-title">New list</div><button class="x" id="a-close" aria-label="Close">×</button></div>
+      ${kindSeg}
+      <div class="field"><input class="txt" id="a-lname" placeholder="List name" style="font-size:16px"></div>
+      <div class="actions"><button type="button" class="primary" id="a-lsave">Create list</button></div>`;
+    bindKind();
+    const inp=sheet.querySelector('#a-lname');
+    const go=()=>{ if(!inp.value.trim()){ inp.focus(); return; } const l=createList(inp.value); closeSheet(); showToast(`Created “${l.name}”`); };
+    sheet.querySelector('#a-lsave').onclick=go;
+    inp.onkeydown=e=>{ if(e.key==='Enter'){ e.preventDefault(); go(); } };
+    sheet.querySelector('#a-close').onclick=closeSheet;
+    return;
+  }
+  const L=listOf(d.list);
   const dd = d.due ? daysUntil(d.due) : null;
   const q = [['Today',0],['Tomorrow',1],['Next week',7],['No date',null]];
   const prevTitle = sheet.querySelector('#a-title')?.value || '';
   sheet.innerHTML = `
     <div class="grab"></div>
     <div class="sh-head"><div class="sh-title">New task</div><button class="x" id="a-close" aria-label="Close">×</button></div>
+    ${kindSeg}
     <div class="field"><textarea id="a-title" class="title-in" rows="1" placeholder="What needs doing?">${esc(prevTitle)}</textarea></div>
     <div class="field"><div class="flabel">List</div>
       <label class="listsel" style="display:inline-flex"><span class="ldot" style="background:hsl(${L.hue},55%,65%)"></span><select id="a-list">${LISTS.map(l=>`<option value="${l.id}" ${l.id===d.list?'selected':''}>${esc(l.name)}</option>`).join('')}</select></label></div>
@@ -1128,6 +1221,7 @@ function renderAddSheet(){
       <div class="qdates">${q.map(([n,v])=>`<button type="button" class="mini ${(v===null?dd===null:dd===v)?'on':''}" data-q="${v===null?'':v}">${n}</button>`).join('')}</div></div>
     <div class="actions"><button type="button" class="primary" id="a-save">Add to ${esc(L.name)}</button></div>`;
   const $ = s => sheet.querySelector(s);
+  bindKind();
   const ti=$('#a-title'); autoGrow(ti);
   ti.addEventListener('input',()=>{ ti.value=ti.value.replace(/\n/g,' '); autoGrow(ti); });
   ti.onkeydown = e=>{ if(e.key==='Enter'){ e.preventDefault(); save(); } };
@@ -1261,6 +1355,8 @@ function openSettings(){
     <div class="set-row"><span>Lists · open tasks</span><span>${LISTS.length} · ${tasks.filter(t=>!t.parent&&t.status!=='completed').length}</span></div>
     <div class="field" style="margin-top:10px"><div class="flabel">Center list</div>
       <label class="listsel" style="display:inline-flex"><select id="s-hub">${LISTS.map(l=>`<option value="${l.id}" ${l.id===hubId()?'selected':''}>${esc(l.name)}</option>`).join('')}</select></label></div>
+    <div class="field"><div class="flabel">Lists</div>
+      <button class="mini" id="s-lists">Create, rename or delete lists…</button></div>
     <div class="field"><div class="flabel">Layout</div>
       <button class="mini" id="s-layout">Adjust spacing and size…</button></div>
     <div class="btn-row">
@@ -1275,6 +1371,7 @@ function openSettings(){
   const $=q=>sheet.querySelector(q);
   $('#s-close').onclick=closeSheet;
   $('#s-layout').onclick=openLayout;
+  $('#s-lists').onclick=openLists;
   $('#s-sync').onclick=()=>{ commitAllPending(); flush(); pull(); closeSheet(); };
   $('#s-sign').onclick=()=>signIn(false);
   $('#s-cid').onclick=()=>{ closeSheet(); showSetup(); };
@@ -1313,7 +1410,7 @@ function openLayout(){
   $('#l-back').onclick=()=>{ sheet.classList.remove('compact'); openSettings(); };
   $('#l-close').onclick=closeSheet;
 }
-document.getElementById('setBtn').onclick = ()=> (state.mode==='settings'||state.mode==='layout') ? closeSheet() : openSettings();
+document.getElementById('setBtn').onclick = ()=> (state.mode==='settings'||state.mode==='layout'||state.mode==='lists') ? closeSheet() : openSettings();
 
 /* ---------- Start ---------- */
 applyTheme('night');
