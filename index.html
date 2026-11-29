@@ -383,7 +383,16 @@ async function pull(){
   try{
     const lists = await getAll('users/@me/lists', 'items');
     const since = new Date(Date.now()-14*DAY).toISOString();
-    const per = await Promise.all(lists.map(l => getAll(`lists/${encodeURIComponent(l.id)}/tasks?showCompleted=true&showHidden=false&completedMin=${encodeURIComponent(since)}`, 'items').then(items=>[l,items])));
+    // Two requests per list: Google's completedMin filter drops every open task, so open and recently-done are fetched separately.
+    const per = await Promise.all(lists.map(async l => {
+      const base = `lists/${encodeURIComponent(l.id)}/tasks`;
+      const [open, done] = await Promise.all([
+        getAll(`${base}?showCompleted=false`, 'items'),
+        getAll(`${base}?showCompleted=true&showHidden=true&completedMin=${encodeURIComponent(since)}`, 'items'),
+      ]);
+      const seen = new Set(open.map(t=>t.id));
+      return [l, open.concat(done.filter(t=>!seen.has(t.id) && t.status==='completed'))];
+    }));
     // Never let a pull overwrite a change the person made while it was running.
     if(queue.length || pendingCount()){ syncing=false; flush(); return; }
     const old = new Map(tasks.map(t=>[t.id,t]));
