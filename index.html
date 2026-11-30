@@ -164,6 +164,11 @@ textarea.notes{resize:vertical;min-height:64px}
 .big.ghost{background:transparent;color:var(--ink);border:1px solid var(--line2)}
 .gbtn{display:flex;align-items:center;justify-content:center;gap:10px}
 .err{color:var(--alert);font-size:13.5px;margin:8px 0 0;min-height:1em}
+.cal-row{display:flex;align-items:center;gap:10px;padding:11px 2px;border-top:1px solid var(--line);font-size:14px;cursor:pointer}
+.cal-row input{width:18px;height:18px;accent-color:var(--accent)}
+.cal-row i{width:10px;height:10px;border-radius:50%;flex:none}
+.cal-row span{flex:1}
+.cal-row b{font-size:11px;color:var(--muted);font-weight:600}
 .set-row{display:flex;justify-content:space-between;gap:12px;padding:10px 0;border-top:1px solid var(--line);font-size:13.5px}
 .set-row:first-of-type{border-top:0}
 .set-row span:first-child{color:var(--muted)}
@@ -302,7 +307,8 @@ function loadCache(){
 }
 
 /* ---------- Google sign-in (OAuth redirect flow; works inside an installed app) ---------- */
-const SCOPE = 'https://www.googleapis.com/auth/tasks email';
+const CAL_SCOPE = 'https://www.googleapis.com/auth/calendar.readonly';
+const scopeStr = () => 'https://www.googleapis.com/auth/tasks email' + (CFG.cal ? ' '+CAL_SCOPE : '');
 const REDIRECT = location.origin + location.pathname;
 let auth = store.get('auth', null);   // {token, exp}
 const tokenValid = () => !!(auth && auth.token && auth.exp > Date.now());
@@ -312,7 +318,7 @@ function signIn(silent){
   const st = Math.random().toString(36).slice(2)+Date.now().toString(36);
   try{ sessionStorage.setItem('tn-state', st); }catch(e){}
   store.set('authTry', Date.now());
-  const q = new URLSearchParams({ client_id:CFG.clientId, redirect_uri:REDIRECT, response_type:'token', scope:SCOPE,
+  const q = new URLSearchParams({ client_id:CFG.clientId, redirect_uri:REDIRECT, response_type:'token', scope:scopeStr(),
     include_granted_scopes:'true', state:st, prompt: silent ? 'none' : 'select_account' });
   if(CFG.hint) q.set('login_hint', CFG.hint);
   location.assign('https://accounts.google.com/o/oauth2/v2/auth?'+q.toString());
@@ -325,7 +331,7 @@ function consumeRedirect(){
   let expected=null; try{ expected=sessionStorage.getItem('tn-state'); sessionStorage.removeItem('tn-state'); }catch(e){}
   if(!expected || q.get('state')!==expected) return 'state_mismatch';
   if(q.get('error')) return q.get('error');
-  auth = { token:q.get('access_token'), exp: Date.now() + (+q.get('expires_in')||3600)*1000 - 60000 };
+  auth = { token:q.get('access_token'), scope:q.get('scope')||'', exp: Date.now() + (+q.get('expires_in')||3600)*1000 - 60000 };
   store.set('auth', auth);
   return 'ok';
 }
@@ -344,6 +350,7 @@ async function signOut(){
   const tok = auth?.token; auth=null; store.del('auth');
   if(tok){ try{ await fetch('https://oauth2.googleapis.com/revoke?token='+encodeURIComponent(tok), {method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}}); }catch(e){} }
   CFG.hint=''; saveCfg(); tasks=[]; LISTS=[]; queue=[]; store.del('cache'); store.del('queue');
+  CALS=[]; events=[]; store.del('cals'); store.del('events');
   syncClusters(); renderChips(); closeSheet(); showSignIn();
 }
 
@@ -377,6 +384,7 @@ async function getAll(path, key){
 /* ---------- Pull everything from Google Tasks ---------- */
 let syncing=false, syncErr='';
 async function pull(){
+  pullCal();
   if(syncing || !tokenValid() || !navigator.onLine) return;
   if(queue.length || pendingCount()) { flush(); return; }
   syncing=true; syncErr=''; renderStatus();
@@ -424,6 +432,254 @@ function setLists(raw){
   const ordered = hub ? [hub, ...raw.filter(l=>l!==hub)] : raw;
   const prevHue = new Map(LISTS.map(l=>[l.id,l.hue]));
   LISTS = ordered.map((l,i)=>({id:l.id, name:l.name, hue: prevHue.get(l.id) ?? HUES[raw.indexOf(l) % HUES.length]}));
+}
+
+/* ---------- Google Calendar (read-only) + galaxy view ---------- */
+// Calendars sit "outside" the tasks: pinch out past your lists and events fade in along a spiral that starts at Now.
+const CAL_API = 'https://www.googleapis.com/calendar/v3/';
+let CALS = store.get('cals', []);                 // {id, name, color, primary}
+let events = store.get('events', []);             // {id, cal, title, start, end (ms), allDay, loc, desc, link}
+let calSyncing=false, calErr='', calLast=0, gal=0, galOn=false, evDraw=[], calNoticeShown=false;
+if(CFG.calDays==null) CFG.calDays = 14;
+const kMin = () => CFG.cal ? 0.012 : 0.22;
+const selCals = () => CALS.filter(c => CFG.calSel ? CFG.calSel.includes(c.id) : true);
+const calOf = id => CALS.find(c=>c.id===id) || {id, name:'Calendar', color:'#94a3b8'};
+async function capi(path){
+  if(!tokenValid()){ const e=new Error('Not signed in'); e.status=401; throw e; }
+  let r;
+  try{ r = await fetch(CAL_API+path, {headers:{Authorization:'Bearer '+auth.token}}); }
+  catch(err){ const e=new Error('Network'); e.network=true; throw e; }
+  if(!r.ok){ const e=new Error('HTTP '+r.status); e.status=r.status; try{ e.detail=(await r.json()).error?.message||''; }catch(x){} throw e; }
+  return r.json();
+}
+async function capiAll(path){
+  let out=[], page=null;
+  do{ const j = await capi(path + (path.includes('?')?'&':'?') + (page?'pageToken='+encodeURIComponent(page):'maxResults=250'));
+      out = out.concat(j.items||[]); page=j.nextPageToken; } while(page);
+  return out;
+}
+function evTime(x){ return x?.dateTime ? new Date(x.dateTime).getTime() : x?.date ? fromIso(x.date).getTime() : null; }
+async function pullCal(force){
+  if(!CFG.cal || calSyncing || !tokenValid() || !navigator.onLine) return;
+  if(!force && Date.now()-calLast < 60000) return;
+  calSyncing=true;
+  try{
+    const list = await capiAll('users/me/calendarList?minAccessRole=reader');
+    CALS = list.filter(c=>!c.deleted).map(c=>({id:c.id, name:c.summaryOverride||c.summary||'(calendar)', color:c.backgroundColor||'#94a3b8', primary:!!c.primary}))
+      .sort((a,b)=>(b.primary-a.primary) || a.name.localeCompare(b.name));
+    const now=Date.now(), tMin=new Date(now-DAY).toISOString(), tMax=new Date(now+CFG.calDays*DAY).toISOString();
+    const per = await Promise.all(selCals().map(async c => {
+      const items = await capiAll(`calendars/${encodeURIComponent(c.id)}/events?singleEvents=true&orderBy=startTime&timeMin=${encodeURIComponent(tMin)}&timeMax=${encodeURIComponent(tMax)}`);
+      return items.filter(e=>e.status!=='cancelled' && !(e.attendees||[]).some(a=>a.self && a.responseStatus==='declined'))
+        .map(e=>({id:c.id+'|'+e.id, cal:c.id, title:e.summary||'(busy)', start:evTime(e.start), end:evTime(e.end), allDay:!e.start?.dateTime,
+          loc:e.location||'', desc:(e.description||'').replace(/<br\s*\/?>/gi,'\n').replace(/<[^>]+>/g,' ').slice(0,800), link:e.htmlLink||''}));
+    }));
+    events = per.flat().filter(e=>e.start!=null && e.end!=null).sort((a,b)=>a.start-b.start);
+    calErr=''; calLast=Date.now();
+    store.set('cals', CALS); store.set('events', events);
+  }catch(e){
+    if(e.status===401) needAuth();
+    else if(e.status===403 && /insufficient|scope/i.test(e.detail||'')) calErr='Calendar permission is missing. In Settings, turn the calendar off and on again.';
+    else if(e.status===403 && /not been used|disabled|accessNotConfigured/i.test(e.detail||'')) calErr='Turn on the Google Calendar API in your Google Cloud project, then sync.';
+    else calErr = e.network ? '' : (e.detail || e.message);
+  }finally{ calSyncing=false; if(galOn) renderChips(); }
+}
+function maybeCalNotice(){ if(calErr && !calNoticeShown){ calNoticeShown=true; showToast(calErr.length>70 ? 'Calendar: see the message in the middle' : calErr); } pullCal(); }
+
+// 0 = tasks only, 1 = full galaxy. Fades in as you zoom out past the lists.
+function galFactor(){
+  if(!CFG.cal) return 0;
+  const a=Math.log(0.2), b=Math.log(0.07), v=clamp((a-Math.log(cam.k))/(a-b),0,1);
+  return v*v*(3-2*v);
+}
+function galCore(){
+  if(!clusters.length) return {x:0,y:0,R:150};
+  let x0=Infinity,y0=Infinity,x1=-Infinity,y1=-Infinity;
+  for(const c of clusters){ x0=Math.min(x0,c.x-c.R); y0=Math.min(y0,c.y-c.R); x1=Math.max(x1,c.x+c.R); y1=Math.max(y1,c.y+c.R); }
+  const x=(x0+x1)/2, y=(y0+y1)/2;
+  let R=120; for(const c of clusters) R=Math.max(R, Math.hypot(c.x-x,c.y-y)+c.R);
+  return {x,y,R};
+}
+// Spiral arm: s = sqrt(hours from now). Distance and angle both grow with s, so the next few hours get the most room.
+function spiralW(core, s){ const r=core.R*1.25 + 46/cam.k + core.R*1.5*s, a=-Math.PI/2 + 1.2*s; return [core.x+r*Math.cos(a), core.y+r*Math.sin(a)]; }
+function spiralS(core, s){ const [x,y]=spiralW(core,s); return w2s(x,y); }
+const hoursTo = (ms, now) => (ms-now)/3600000;
+// Size = how soon it starts: the next event is the biggest, then it drops off quickly over the coming hours.
+function evR(e, now, isNext){
+  if(e.start<=now) return 24;
+  if(isNext) return 28;
+  const h=hoursTo(e.start,now);
+  return e.allDay ? 8 : 7 + 16*Math.exp(-h/8);
+}
+const fmtTime = ms => new Date(ms).toLocaleTimeString([], {hour:'numeric', minute:'2-digit'}).replace(':00','');
+function whenText(e, now){
+  if(e.allDay){ const d=Math.round((fromIso(iso(new Date(e.start))) - today)/DAY); return d<=0?'Today':d===1?'Tomorrow':new Date(e.start).toLocaleDateString([], {weekday:'short'}); }
+  if(e.start<=now && e.end>now) return 'Now';
+  const d=Math.round((new Date(new Date(e.start).setHours(0,0,0,0)) - today)/DAY);
+  return d===0 ? fmtTime(e.start) : `${new Date(e.start).toLocaleDateString([], {weekday:'short'})} ${fmtTime(e.start)}`;
+}
+function countdown(e, now){
+  if(e.start<=now) return 'now';
+  const m=Math.round((e.start-now)/60000);
+  return m<60 ? `${m}m` : m<48*60 ? `${Math.round(m/60)}h` : `${Math.round(m/1440)}d`;
+}
+function visibleEvents(now){
+  const sel = new Set(selCals().map(c=>c.id));
+  return events.filter(e=>sel.has(e.cal) && e.end>now);
+}
+function drawGalaxy(now, g){
+  evDraw=[];
+  if(g<=0.01) return;
+  const T=theme, core=galCore(), nowMs=Date.now();
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+  ctx.globalAlpha=0.7*g; ctx.fillStyle=T.bg; ctx.fillRect(0,0,W,H);   // let the tasks recede
+  const [ccx,ccy]=w2s(core.x,core.y), cR=core.R*cam.k*1.12;
+  // core ring + NOW
+  ctx.globalAlpha=g; ctx.strokeStyle=T.accent; ctx.lineWidth=1.5; ctx.setLineDash([3,5]);
+  ctx.beginPath(); ctx.arc(ccx,ccy,cR,0,Math.PI*2); ctx.stroke(); ctx.setLineDash([]);
+  ctx.font='700 11px system-ui,sans-serif'; ctx.textAlign='center'; ctx.textBaseline='alphabetic';
+  if(ctx.letterSpacing!==undefined) ctx.letterSpacing='2px';
+  ctx.fillStyle=T.accent; ctx.fillText('NOW', ccx, ccy+cR+16);
+  if(ctx.letterSpacing!==undefined) ctx.letterSpacing='0px';
+  // spiral guide
+  const sMax=Math.sqrt(CFG.calDays*24);
+  ctx.globalAlpha=0.16*g; ctx.strokeStyle=T.labelDim; ctx.lineWidth=1; ctx.beginPath();
+  for(let s=0;s<=sMax;s+=0.04){ const [x,y]=spiralS(core,s); s?ctx.lineTo(x,y):ctx.moveTo(x,y); } ctx.stroke();
+  // day markers along the arm (labels drawn last, only where there's room)
+  const dayMarks=[]; let lastL=null;
+  for(let d=1; d<=CFG.calDays; d++){
+    const mid=today.getTime()+d*DAY, h=hoursTo(mid,nowMs); if(h<=0) continue;
+    const [x,y]=spiralS(core,Math.sqrt(h)); if(x<-40||y<-40||x>W+40||y>H+40) continue;
+    ctx.globalAlpha=0.5*g; ctx.fillStyle=T.labelDim; ctx.beginPath(); ctx.arc(x,y,2,0,Math.PI*2); ctx.fill();
+    if(lastL && Math.hypot(x-lastL[0],y-lastL[1])<46) continue; lastL=[x,y];
+    dayMarks.push({x,y,txt:new Date(mid).toLocaleDateString([], {weekday:'short', day:'numeric'})});
+  }
+  const vis = visibleEvents(nowMs);
+  // all-day events covering today: small dots on the core ring
+  const todayAll = vis.filter(e=>e.allDay && e.start<=nowMs);
+  todayAll.forEach((e,i)=>{
+    const a=-Math.PI/2 + Math.PI*0.35 + i*0.32, x=ccx+cR*Math.cos(a), y=ccy+cR*Math.sin(a), col=calOf(e.cal).color;
+    const fa = state.calFocus && state.calFocus!==e.cal ? 0.15 : 1;
+    ctx.globalAlpha=g*fa; ctx.fillStyle=col; ctx.beginPath(); ctx.arc(x,y,6,0,Math.PI*2); ctx.fill();
+    ctx.strokeStyle=T.bg; ctx.lineWidth=1.5; ctx.stroke();
+    evDraw.push({e,x,y,r:6,fa});
+  });
+  // events along the spiral (mixed calendars, color = calendar)
+  const arm = vis.filter(e=>!(e.allDay && e.start<=nowMs));
+  const next = arm.find(e=>e.start>nowMs && !e.allDay);
+  const placed=[];
+  for(const e of arm){
+    const r=evR(e,nowMs,e===next);
+    let s=Math.sqrt(Math.max(0,hoursTo(e.start,nowMs))), p=spiralS(core,s);
+    for(let i=0;i<300;i++){
+      if(!placed.slice(-16).some(q=>Math.hypot(q.x-p[0],q.y-p[1])<q.r+r+5)) break;
+      s+=0.025; p=spiralS(core,s);
+    }
+    placed.push({e,x:p[0],y:p[1],r,fa: state.calFocus && state.calFocus!==e.cal ? 0.15 : 1});
+  }
+  for(const q of placed){
+    const {e,x,y,r,fa}=q; if(x<-60||y<-60||x>W+60||y>H+60){ evDraw.push(q); continue; }
+    const col=calOf(e.cal).color, live=e.start<=nowMs;
+    ctx.globalAlpha=g*fa;
+    if(e.allDay){ ctx.strokeStyle=col; ctx.lineWidth=2; ctx.beginPath(); ctx.arc(x,y,r,0,Math.PI*2); ctx.stroke(); }
+    else{
+      ctx.fillStyle=col; ctx.beginPath(); ctx.arc(x,y,r,0,Math.PI*2); ctx.fill();
+      ctx.strokeStyle=T.bg; ctx.lineWidth=1.5; ctx.stroke();
+      // duration arc: a full ring = 2 hours or more
+      const frac=clamp((e.end-e.start)/(120*60000),0.04,1);
+      ctx.globalAlpha=g*fa*0.85; ctx.strokeStyle=col; ctx.lineWidth=2;
+      ctx.beginPath(); ctx.arc(x,y,r+4,-Math.PI/2,-Math.PI/2+frac*Math.PI*2); ctx.stroke();
+      if(live){ ctx.setLineDash([5,4]); ctx.lineDashOffset=-now/60; ctx.strokeStyle=T.mark; ctx.lineWidth=1.6;
+        ctx.beginPath(); ctx.arc(x,y,r+9,0,Math.PI*2); ctx.stroke(); ctx.setLineDash([]); }
+      if(r>=17){ ctx.globalAlpha=g*fa; ctx.fillStyle='#0b0f17'; ctx.font=`800 ${Math.min(13,r*0.5)|0}px system-ui,sans-serif`;
+        ctx.textBaseline='middle'; ctx.fillText(countdown(e,nowMs), x, y+1); ctx.textBaseline='alphabetic'; }
+    }
+    evDraw.push(q);
+  }
+  // labels
+  if(g>0.55){
+    const rects=[{x:ccx-24,y:ccy+cR+2,w:48,h:16}];
+    const hits=r=>rects.some(q=>r.x<q.x+q.w && r.x+r.w>q.x && r.y<q.y+q.h && r.y+r.h>q.y);
+    const cand=[...placed].filter(q=>q.x>-20&&q.y>-20&&q.x<W+20&&q.y<H+20).sort((a,b)=>(b.fa-a.fa)||(b.r-a.r)).slice(0,30);
+    ctx.font='500 12px system-ui,sans-serif';
+    for(const q of cand){
+      const txt=fit(`${whenText(q.e,nowMs)} · ${q.e.title}`, 170), tw=ctx.measureText(txt).width, ly=q.y+q.r+(q.e.allDay?16:20);
+      const rect={x:q.x-tw/2-6,y:ly-13,w:tw+12,h:18}; if(hits(rect)) continue; rects.push(rect);
+      ctx.globalAlpha=g*q.fa; ctx.fillStyle=T.labelBg; roundRect(rect.x,rect.y,rect.w,rect.h,9); ctx.fill();
+      ctx.fillStyle=T.label; ctx.fillText(txt,q.x,ly);
+    }
+    ctx.font='600 10.5px system-ui,sans-serif';
+    for(const m of dayMarks){
+      const tw=ctx.measureText(m.txt).width, rect={x:m.x-tw/2-3,y:m.y-19,w:tw+6,h:14};
+      if(hits(rect) || placed.some(q=>Math.hypot(q.x-m.x,q.y-(m.y-12))<q.r+10)) continue; rects.push(rect);
+      ctx.globalAlpha=0.75*g; ctx.fillStyle=T.labelDim; ctx.fillText(m.txt, m.x, m.y-7);
+    }
+    if(!vis.length || calErr){
+      ctx.globalAlpha=g; ctx.font='13px system-ui,sans-serif'; ctx.fillStyle=calErr?T.ui.warn:T.labelDim;
+      const msg = calErr || (CALS.length ? `No events in the next ${CFG.calDays} days` : calSyncing ? 'Loading calendars…' : 'Sync to load your calendars');
+      const words=msg.split(' '); let line='', yy=ccy+cR+28;
+      for(const w of words){ if(ctx.measureText(line+w).width>Math.min(300,W-40)){ ctx.fillText(line.trim(),ccx,yy); yy+=17; line=''; } line+=w+' '; }
+      ctx.fillText(line.trim(),ccx,yy);
+    }
+  }
+  ctx.globalAlpha=1;
+}
+function galaxyTap(sx,sy){
+  const hit=[...evDraw].reverse().find(q=>Math.hypot(q.x-sx,q.y-sy)<=q.r+8);
+  if(hit){ openEvent(hit.e.id); return; }
+  if(state.mode){ closeSheet(); return; }
+  const core=galCore(), [x,y]=w2s(core.x,core.y);
+  if(Math.hypot(sx-x,sy-y) <= core.R*cam.k*1.12+24) fitAll(true);   // tap the core to dive back into tasks
+}
+function renderCalChips(){
+  const sel=selCals(), now=Date.now(), vis=visibleEvents(now);
+  chipsEl.innerHTML = `<button class="chip" data-cals="1">Calendars ▾ <b>${sel.length}/${CALS.length}</b></button>` +
+    sel.map(c=>`<button class="chip ${state.calFocus===c.id?'on':''}" data-cf="${esc(c.id)}"><i style="background:${esc(c.color)}"></i>${esc(c.name)} <b>${vis.filter(e=>e.cal===c.id).length}</b></button>`).join('');
+}
+function openEvent(id){
+  const e=events.find(x=>x.id===id); if(!e) return;
+  state.mode='event'; state.sel=null;
+  const c=calOf(e.cal), now=Date.now();
+  const sameDay = new Date(e.start).toDateString()===new Date(e.end-1).toDateString();
+  const dateL = new Date(e.start).toLocaleDateString([], {weekday:'long', month:'short', day:'numeric'});
+  const when = e.allDay ? (sameDay ? `${dateL} · all day` : `${dateL} – ${new Date(e.end-1).toLocaleDateString([], {weekday:'short', month:'short', day:'numeric'})}`)
+    : sameDay ? `${dateL} · ${fmtTime(e.start)} – ${fmtTime(e.end)}` : `${dateL} ${fmtTime(e.start)} – ${new Date(e.end).toLocaleDateString([], {weekday:'short'})} ${fmtTime(e.end)}`;
+  const mins=Math.round((e.end-e.start)/60000);
+  const status = e.start<=now ? `Happening now · ends ${fmtTime(e.end)}` : `Starts in ${countdown(e,now)}`;
+  sheet.innerHTML = `
+    <div class="grab"></div>
+    <div class="sh-head"><div class="sh-title">${esc(e.title)}</div><button class="x" id="e-close" aria-label="Close">×</button></div>
+    <div class="set-row"><span>Calendar</span><span><i style="display:inline-block;width:9px;height:9px;border-radius:50%;background:${esc(c.color)};margin-right:6px"></i>${esc(c.name)}</span></div>
+    <div class="set-row"><span>When</span><span style="text-align:right">${esc(when)}</span></div>
+    ${e.allDay?'':`<div class="set-row"><span>Length</span><span>${mins<60?mins+' min':(mins/60).toFixed(mins%60?1:0)+' h'}</span></div>`}
+    <div class="set-row"><span>Status</span><span>${esc(status)}</span></div>
+    ${e.loc?`<div class="set-row"><span>Where</span><span style="text-align:right">${esc(e.loc)}</span></div>`:''}
+    ${e.desc.trim()?`<p class="muted" style="font-size:13px;white-space:pre-wrap;margin:12px 0 0">${esc(e.desc.trim())}</p>`:''}
+    ${e.link?`<div class="btn-row"><a class="mini" href="${esc(e.link)}" target="_blank" rel="noopener" style="text-decoration:none">Open in Google Calendar</a></div>`:''}`;
+  showSheet();
+  sheet.querySelector('#e-close').onclick=closeSheet;
+}
+function openCals(){
+  state.mode='cals'; state.sel=null;
+  const on = id => CFG.calSel ? CFG.calSel.includes(id) : true;
+  sheet.innerHTML = `
+    <div class="grab"></div>
+    <div class="sh-head"><div class="sh-title">Calendars</div><button class="x" id="c-close" aria-label="Close">×</button></div>
+    ${CALS.length ? CALS.map(c=>`<label class="cal-row"><input type="checkbox" data-cid="${esc(c.id)}" ${on(c.id)?'checked':''}><i style="background:${esc(c.color)}"></i><span>${esc(c.name)}</span>${c.primary?'<b>Main</b>':''}</label>`).join('')
+      : `<p class="muted" style="font-size:13px">${calErr?esc(calErr):'No calendars loaded yet.'}</p>`}
+    <div class="field" style="margin-top:14px"><div class="flabel">Look ahead</div>
+      <div class="seg" id="c-days" style="grid-template-columns:repeat(3,1fr)">${[7,14,30].map(d=>`<button type="button" data-d="${d}" class="${CFG.calDays===d?'on':''}">${d} days</button>`).join('')}</div></div>
+    <p class="muted" style="font-size:12px;margin:6px 0 0">Tap a calendar's chip at the top to spotlight it; tap again to show all.</p>`;
+  showSheet();
+  const $=q=>sheet.querySelector(q);
+  $('#c-close').onclick=closeSheet;
+  sheet.querySelectorAll('[data-cid]').forEach(cb=>cb.onchange=()=>{
+    CFG.calSel=[...sheet.querySelectorAll('[data-cid]')].filter(x=>x.checked).map(x=>x.dataset.cid);
+    if(CFG.calSel.length===CALS.length) CFG.calSel=null;
+    if(state.calFocus && CFG.calSel && !CFG.calSel.includes(state.calFocus)) state.calFocus=null;
+    saveCfg(); renderChips(); pullCal(true);
+  });
+  $('#c-days').onclick=ev=>{ const b=ev.target.closest('button'); if(!b) return; CFG.calDays=+b.dataset.d; saveCfg(); openCals(); pullCal(true); };
 }
 
 /* ---------- Pending changes queue (survives closing the app and going offline) ---------- */
@@ -549,7 +805,7 @@ document.addEventListener('visibilitychange', ()=>{
 addEventListener('pagehide', commitAllPending);
 
 /* ---------- State ---------- */
-const state = { filter:'all', showDone:false, sel:null, mode:null };
+const state = { filter:'all', showDone:false, sel:null, mode:null, calFocus:null };
 const FILTERS = [
   {id:'all',     name:'All',          test:()=>true},
   {id:'overdue', name:'Overdue',      test:t=>t.due && daysUntil(t.due)<0},
@@ -696,8 +952,8 @@ function resize(){ DPR=Math.min(2,window.devicePixelRatio||1); W=innerWidth; H=i
 addEventListener('resize', resize); resize();
 const s2w = (sx,sy) => ({x:(sx-W/2)/cam.k+cam.x, y:(sy-CY())/cam.k+cam.y});
 const w2s = (x,y) => [(x-cam.x)*cam.k+W/2, (y-cam.y)*cam.k+CY()];
-function zoomAt(sx,sy,k){ const w=s2w(sx,sy); cam.k=clamp(k,0.22,4); cam.x=w.x-(sx-W/2)/cam.k; cam.y=w.y-(sy-CY())/cam.k; }
-function tweenTo(x,y,k,ms=520){ camTween={from:{...cam},to:{x,y,k:clamp(k,0.22,4)},t0:performance.now(),ms}; }
+function zoomAt(sx,sy,k){ const w=s2w(sx,sy); cam.k=clamp(k,kMin(),4); cam.x=w.x-(sx-W/2)/cam.k; cam.y=w.y-(sy-CY())/cam.k; }
+function tweenTo(x,y,k,ms=520){ camTween={from:{...cam},to:{x,y,k:clamp(k,kMin(),4)},t0:performance.now(),ms}; }
 function fitAll(animate=true){
   if(!clusters.length) return;
   let x0=Infinity,y0=Infinity,x1=-Infinity,y1=-Infinity;
@@ -826,6 +1082,7 @@ function draw(now){
 
   // ---- labels (screen space, no text shadows) ----
   ctx.setTransform(DPR,0,0,DPR,0,0);
+  if(gal>=0.35){ drawGalaxy(now, gal); return; }
   ctx.textAlign='center'; ctx.textBaseline='alphabetic';
   const k = cam.k;
   const clRects=[];
@@ -888,6 +1145,7 @@ function draw(now){
       ctx.globalAlpha=1;
     }
   }
+  drawGalaxy(now, gal);
 }
 function roundRect(x,y,w,h,r){ ctx.beginPath(); ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r); ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath(); }
 const fitCache = new Map();
@@ -917,6 +1175,8 @@ function frame(now){
     t.halo = haloFor(t, t.r);
   }
   step(nodes);
+  gal = galFactor();
+  if((gal>0.5)!==galOn){ galOn=gal>0.5; renderChips(); if(galOn) maybeCalNotice(); }
   draw(now);
   requestAnimationFrame(frame);
 }
@@ -939,7 +1199,7 @@ cv.addEventListener('pointermove', e=>{
     if(gesture.moved){ cam.x=gesture.cx-dx/cam.k; cam.y=gesture.cy-dy/cam.k; }
   } else if(gesture.type==='pinch' && ptrs.size>=2){
     const [a,b]=[...ptrs.values()]; const m=mid(a,b);
-    cam.k = clamp(gesture.k0*dist(a,b)/gesture.d0,0.22,4);
+    cam.k = clamp(gesture.k0*dist(a,b)/gesture.d0,kMin(),4);
     cam.x = gesture.w.x-(m.x-W/2)/cam.k; cam.y = gesture.w.y-(m.y-CY())/cam.k;
   }
 });
@@ -964,6 +1224,7 @@ function hitTest(sx,sy){
   return null;
 }
 function handleTap(sx,sy){
+  if(gal>0.5){ galaxyTap(sx,sy); return; }
   const h = hitTest(sx,sy);
   if(h?.task){ openTask(h.task.id, true); return; }
   if(state.mode){ closeSheet(); return; }
@@ -973,6 +1234,7 @@ function handleTap(sx,sy){
 /* ---------- UI: chips, legend, hint ---------- */
 const chipsEl = document.getElementById('chips');
 function renderChips(){
+  if(galOn){ renderCalChips(); return; }
   const open = tasks.filter(t=>!t.parent && t.status!=='completed');
   chipsEl.innerHTML = FILTERS.map(f=>{
     const n = f.id==='all' ? open.length : open.filter(t=>f.test(t) || childrenOf(t).some(s=>s.status!=='completed'&&f.test(s))).length;
@@ -981,6 +1243,8 @@ function renderChips(){
 }
 chipsEl.addEventListener('click', e=>{
   const b = e.target.closest('button'); if(!b) return;
+  if(b.dataset.cals){ openCals(); return; }
+  if(b.dataset.cf!==undefined){ state.calFocus = state.calFocus===b.dataset.cf ? null : b.dataset.cf; renderChips(); return; }
   if(b.dataset.done){ state.showDone=!state.showDone; layoutClusters(false); reheat(); }
   else state.filter = (state.filter===b.dataset.f && b.dataset.f!=='all') ? 'all' : b.dataset.f;
   renderChips();
@@ -1359,6 +1623,11 @@ function openSettings(){
       <button class="mini" id="s-lists">Create, rename or delete lists…</button></div>
     <div class="field"><div class="flabel">Layout</div>
       <button class="mini" id="s-layout">Adjust spacing and size…</button></div>
+    <div class="field"><div class="flabel">Calendar galaxy</div>
+      ${CFG.cal ? `<div class="btn-row" style="margin:0"><button class="mini" id="s-cals">Choose calendars…</button><button class="mini" id="s-caloff">Turn off</button></div>
+        <div class="muted" style="font-size:12px;margin-top:6px">Pinch out past your lists to see upcoming events.</div>`
+      : `<button class="mini" id="s-calon">Show Google Calendar…</button>
+        <div class="muted" style="font-size:12px;margin-top:6px">Read-only. Google will ask once for permission to see your calendars. The Google Calendar API must be turned on in your Cloud project.</div>`}</div>
     <div class="btn-row">
       <button class="mini" id="s-sync">Sync now</button>
       <button class="mini" id="s-sign">${tokenValid()?'Switch account':'Sign in'}</button>
@@ -1372,7 +1641,10 @@ function openSettings(){
   $('#s-close').onclick=closeSheet;
   $('#s-layout').onclick=openLayout;
   $('#s-lists').onclick=openLists;
-  $('#s-sync').onclick=()=>{ commitAllPending(); flush(); pull(); closeSheet(); };
+  const calOn=$('#s-calon'); if(calOn) calOn.onclick=()=>{ CFG.cal=true; CFG.calPending=true; saveCfg(); commitAllPending(); signIn(false); };
+  const calsB=$('#s-cals'); if(calsB) calsB.onclick=openCals;
+  const calOff=$('#s-caloff'); if(calOff) calOff.onclick=()=>{ CFG.cal=false; saveCfg(); CALS=[]; events=[]; store.del('cals'); store.del('events'); state.calFocus=null; if(cam.k<0.22) fitAll(true); openSettings(); };
+  $('#s-sync').onclick=()=>{ commitAllPending(); flush(); calLast=0; pull(); closeSheet(); };
   $('#s-sign').onclick=()=>signIn(false);
   $('#s-cid').onclick=()=>{ closeSheet(); showSetup(); };
   $('#s-out').onclick=()=>signOut();
@@ -1415,6 +1687,14 @@ document.getElementById('setBtn').onclick = ()=> (state.mode==='settings'||state
 /* ---------- Start ---------- */
 applyTheme('night');
 const authResult = consumeRedirect();
+if(CFG.calPending){
+  CFG.calPending=false;
+  if(authResult!=='ok') CFG.cal=false;
+  else if(auth && auth.scope && !auth.scope.includes('calendar')){ CFG.cal=false; setTimeout(()=>showToast('Calendar access wasn’t granted'), 600); }
+  else setTimeout(()=>showToast('Calendar on: pinch out past your lists to see it'), 600);
+  saveCfg();
+}
+if(CFG.cal) document.getElementById('hint').textContent = 'Pinch out past your lists to see your calendar · tap a bubble';
 const hadCache = loadCache();
 if(hadCache) initialLayout(); else renderChips();
 renderStatus();

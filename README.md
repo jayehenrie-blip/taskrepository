@@ -8,6 +8,15 @@ Your Google Tasks shown as a 2D map of bubbles. Each list is a cluster, each tas
 
 Everything reads from and saves to Google Tasks directly. There is no server; the app keeps only a cached copy, settings and unsaved changes on each device.
 
+## Calendar galaxy (optional)
+
+Turn it on in **Settings → Calendar galaxy**. Pinch out past your lists and your Google Calendar events fade in along a spiral that starts at **Now** (your tasks sit at the core).
+
+- **Distance along the spiral** = when it starts; **size** = how soon (the next event is the biggest).
+- **Color** = which calendar. The arc around each event shows its length (a full ring = 2 hours or more). A dashed spinning outline means it's happening now.
+- Use **Calendars ▾** to choose calendars and how far ahead to look; tap a calendar chip to spotlight it. Tap the core to dive back into your tasks.
+- Read-only. Requires the **Google Calendar API** to be enabled in the same Google Cloud project.
+
 ## Hosting
 
 This is a static site. Turn on **Settings → Pages → Deploy from a branch → main / (root)**. The app opens at `https://<user>.github.io/<repo>/`.
