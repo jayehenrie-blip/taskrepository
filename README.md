@@ -8,14 +8,15 @@ Your Google Tasks shown as a 2D map of bubbles. Each list is a cluster, each tas
 
 Everything reads from and saves to Google Tasks directly. There is no server; the app keeps only a cached copy, settings and unsaved changes on each device.
 
-## Calendar galaxy (optional)
+## Calendar timeline (optional)
 
-Turn it on in **Settings → Calendar galaxy**. Pinch out past your lists and your Google Calendar events fade in along a spiral that starts at **Now** (your tasks sit at the core).
+Turn it on in **Settings → Calendar timeline**. From the task map, **swipe left starting near the right edge** and a horizontal timeline slides in. The dot at the left end is **Now**, and events sit to the right at their real distance in time. Scroll sideways to look ahead. To go back, swipe right from the timeline's left edge or use Android Back.
 
-- **Distance along the spiral** = when it starts; **size** = how soon (the next event is the biggest).
-- **Color** = which calendar. The arc around each event shows its length (a full ring = 2 hours or more). A dashed spinning outline means it's happening now.
-- Use **Calendars ▾** to choose calendars and how far ahead to look; tap a calendar chip to spotlight it. Tap the core to dive back into your tasks.
-- Read-only. Requires the **Google Calendar API** to be enabled in the same Google Cloud project.
+- Each event is a small card (title + time) on a dot. Cards that would overlap stack above and below the line.
+- Calendars are told apart by a thin outline and a small dot in the calendar's color. Dashed outline = happening now.
+- The top chips set the range (7 / 14 / 30 days, default 14) and turn each calendar on or off.
+- Tap a card or dot for details. Create (+), edit and delete events from there. Edits to a repeating event change that occurrence only. Event edits need a connection.
+- Permissions: `calendar.readonly` (calendar list) + `calendar.events` (edit events). Requires the **Google Calendar API** in the same Google Cloud project.
 
 ## Hosting
 
