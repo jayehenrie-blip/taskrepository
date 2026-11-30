@@ -199,6 +199,7 @@ body.tl-open .keybtn{opacity:0;pointer-events:none}
 .tl-banner[hidden]{display:none}
 .tl-line{position:absolute;height:2px;margin-top:-1px;background:var(--line2);border-radius:2px}
 .tl-day{position:absolute;top:0;width:1px;background:var(--line)}
+.tl-night{position:absolute;top:0;background:rgba(255,255,255,.025)}
 .tl-dlabel{position:absolute;top:10px;transform:translateX(6px);font-size:11px;font-weight:700;color:var(--muted);letter-spacing:.04em;white-space:nowrap;text-transform:uppercase}
 .tl-tick{position:absolute;width:1px;height:8px;background:var(--line2)}
 .tl-hlabel{position:absolute;transform:translateX(-50%);font-size:10px;color:var(--dim);white-space:nowrap}
@@ -553,10 +554,10 @@ function countdown(e, now){
 }
 function cardWhen(e, now){
   const dayOf = ms => Math.round((new Date(ms).setHours(0,0,0,0) - today)/DAY);
-  const d = dayOf(Math.max(e.start, now)), dayL = d===0?'Today':d===1?'Tomorrow':new Date(e.start).toLocaleDateString([], {weekday:'short', month:'short', day:'numeric'});
+  const d = dayOf(Math.max(e.start, now)), dayL = d===0?'Today':d===1?'Tomorrow':new Date(e.start).toLocaleDateString([], {weekday:'short', day:'numeric'});
   if(e.allDay) return `${e.start<=now?'Today':dayL} · all day`;
   if(e.start<=now) return `Now–${fmtTime(e.end)}`;
-  return d===0 ? fmtTime(e.start) : `${dayL.replace(/, [A-Z][a-z]{2} \d+$/,'')} ${fmtTime(e.start)}`;
+  return d===0 ? fmtTime(e.start) : `${dayL} ${fmtTime(e.start)}`;
 }
 const visibleEvents = now => { const sel=new Set(selCals().map(c=>c.id)); const until=now+CFG.calDays*DAY;
   return events.filter(e=>sel.has(e.cal) && e.end>now && e.start<until && !evHidden.has(e.id)); };
@@ -564,7 +565,7 @@ const visibleEvents = now => { const sel=new Set(selCals().map(c=>c.id)); const 
 /* ---------- Timeline page ---------- */
 const tl = document.getElementById('tl'), tlScroll = document.getElementById('tlScroll'), tlTrack = document.getElementById('tlTrack');
 const tlBanner = document.getElementById('tlBanner');
-const TL = {pxH:28, padL:34, cardW:118, cardH:36, laneGap:6, stem:12, gapX:6};
+const TL = {pxH:21, night:14, padL:34, cardW:118, cardH:36, laneGap:6, stem:12, gapX:6};
 let tlOpen=false, pageP=0, tlSel=null;
 function setPage(p, animate){
   pageP = p;
@@ -593,8 +594,17 @@ addEventListener('popstate', ()=>{ if(tlOpen && !history.state?.tl) closeTimelin
 function tlTop(){ tl.style.top = document.querySelector('.top').offsetHeight + 'px'; }
 addEventListener('resize', ()=>{ if(tlOpen){ tlTop(); renderTimeline(); } });
 
+// Waking hours (6 AM–10 PM) get full scale; each night (10 PM–6 AM) is squeezed into a thin band.
+const DAY_W = () => TL.night + 16*TL.pxH;
+function tlPos(ms){
+  const d = new Date(ms), mid = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  const di = Math.round((mid - today)/DAY), h = (ms - mid.getTime())/3600000;
+  if(h < 6)  return di*DAY_W() + (h+2)/8*TL.night;            // after midnight: second part of the night band
+  if(h >= 22) return (di+1)*DAY_W() + (h-22)/8*TL.night;      // before midnight: first part of the next band
+  return di*DAY_W() + TL.night + (h-6)*TL.pxH;
+}
 // x position for a time; events already under way are pinned to the Now dot.
-const tlX = (ms, now) => TL.padL + Math.max(0, (ms-now)/3600000) * TL.pxH;
+const tlX = (ms, now) => TL.padL + Math.max(0, tlPos(ms) - tlPos(now));
 function layoutCards(vis, now){
   // Greedy lanes: above-1, below-1, above-2, below-2… A card takes the first lane where it doesn't touch the previous card.
   const lanes=[]; const out=[];
@@ -618,11 +628,13 @@ function renderTimeline(){
   const topNeed = 40 + TL.stem + nUp*laneH, botNeed = TL.stem + nDn*laneH + 40;
   const lineY = Math.max(topNeed, Math.round(viewH*0.46));
   const trackH = Math.max(viewH, lineY + botNeed);
-  const trackW = TL.padL + CFG.calDays*24*TL.pxH + TL.cardW + 40;
+  const trackW = TL.padL + tlPos(now+CFG.calDays*DAY) - tlPos(now) + TL.cardW + 40;
   let h = '';
   // day boundaries + labels, hour ticks
   for(let d=0; d<=CFG.calDays; d++){
     const mid = new Date(today.getFullYear(), today.getMonth(), today.getDate()+d).getTime();
+    const n0 = mid - 2*3600000, n1 = mid + 6*3600000;
+    if(n1 > now){ const x0=tlX(n0,now), x1=tlX(n1,now); if(x1-x0>1) h += `<div class="tl-night" style="left:${x0}px;width:${x1-x0}px;height:${trackH}px"></div>`; }
     if(mid > now){
       const x = tlX(mid, now);
       h += `<div class="tl-day" style="left:${x}px;height:${trackH}px"></div>`;

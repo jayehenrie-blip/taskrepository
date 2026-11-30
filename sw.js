@@ -1,6 +1,6 @@
 // Task Nebula service worker: keeps the app itself available offline.
 // Google sign-in and Google Tasks requests always go straight to the network.
-const CACHE = 'tn-shell-v8';
+const CACHE = 'tn-shell-v9';
 const SHELL = ['./', './index.html', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png', './icons/maskable-512.png'];
 
 self.addEventListener('install', e => {
