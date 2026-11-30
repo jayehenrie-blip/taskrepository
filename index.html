@@ -527,6 +527,16 @@ function visibleEvents(now){
   const sel = new Set(selCals().map(c=>c.id));
   return events.filter(e=>sel.has(e.cal) && e.end>now);
 }
+// Dust particles, made once. u = position along the arm (0 = now, 1 = end), biased toward now so the near future is densest.
+const DUST = (()=>{
+  const R=rng(42), cols=['#cfd8ea','#a5c8ff','#5eead4','#e6eaf2'], out=[];
+  const gauss=()=>{ let v=0; for(let i=0;i<3;i++) v+=R(); return (v/3-0.5)*2; };
+  for(let i=0;i<1100;i++)   // core band: tight, small, brighter
+    out.push({u:Math.pow(R(),1.5), off:gauss()*0.9, jit:gauss()*0.6, w:1, sz:R()*1.1+0.5, al:R()*0.4+0.2, col:cols[i%3]});
+  for(let i=0;i<1100;i++)   // haze: wider, random size and thickness, fainter
+    out.push({u:Math.pow(R(),1.3), off:gauss()*2.4, jit:gauss()*1.8, w:0.6+R()*1.6, sz:R()<0.85?R()*1.4+0.4:R()*2.6+1.2, al:R()*0.16+0.04, col:cols[(i*7)%4]});
+  return out;
+})();
 function drawGalaxy(now, g){
   evDraw=[];
   if(g<=0.01) return;
@@ -541,10 +551,18 @@ function drawGalaxy(now, g){
   if(ctx.letterSpacing!==undefined) ctx.letterSpacing='2px';
   ctx.fillStyle=T.accent; ctx.fillText('NOW', ccx, ccy+cR+16);
   if(ctx.letterSpacing!==undefined) ctx.letterSpacing='0px';
-  // spiral guide
+  // dust arm: a dense band of tiny stars plus a fainter, wider, more varied haze around it
   const sMax=Math.sqrt(CFG.calDays*24);
-  ctx.globalAlpha=0.16*g; ctx.strokeStyle=T.labelDim; ctx.lineWidth=1; ctx.beginPath();
-  for(let s=0;s<=sMax;s+=0.04){ const [x,y]=spiralS(core,s); s?ctx.lineTo(x,y):ctx.moveTo(x,y); } ctx.stroke();
+  for(const d of DUST){
+    const s=d.u*sMax; if(s<0.05) continue;
+    const r=core.R*1.25 + 46/cam.k + core.R*1.5*s, a=-Math.PI/2 + 1.2*s;
+    const wdt=(core.R*(0.08+0.06*s) + 9/cam.k)*d.w;           // arm widens as it winds out
+    const wx=core.x+(r+d.off*wdt)*Math.cos(a) + d.jit*wdt*Math.cos(a+Math.PI/2);
+    const wy=core.y+(r+d.off*wdt)*Math.sin(a) + d.jit*wdt*Math.sin(a+Math.PI/2);
+    const [x,y]=w2s(wx,wy); if(x<-4||y<-4||x>W+4||y>H+4) continue;
+    ctx.globalAlpha=g*d.al*Math.max(0.25,1-s/sMax*0.75); ctx.fillStyle=d.col;
+    if(d.sz<1.1) ctx.fillRect(x,y,d.sz,d.sz); else { ctx.beginPath(); ctx.arc(x,y,d.sz,0,Math.PI*2); ctx.fill(); }
+  }
   // day markers along the arm (labels drawn last, only where there's room)
   const dayMarks=[]; let lastL=null;
   for(let d=1; d<=CFG.calDays; d++){
